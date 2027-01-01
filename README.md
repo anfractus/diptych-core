@@ -79,6 +79,7 @@ diptych-core ls                         # list your terminals
 diptych-core attach <id>                # jump back in (ctrl+] to detach)
 diptych-core read <id> --lines 50       # print the latest output
 diptych-core wait <id> --status done    # wait until the program is done (or ends)
+diptych-core report done "Tests passed" # report a status for the terminal this runs in
 diptych-core resume <id>                # after a reboot, run the program again
 diptych-core kill <id>                  # end a terminal and its program
 diptych-core server stop                # stop the engine; your programs keep running
@@ -92,6 +93,12 @@ still there, with what each program last reported, such as `working 40%` or
 reports one of the states you name, or passes on its exit code when it ends.
 Programs started in a terminal find its id in `DIPTYCH_CORE_TERMINAL_ID`, so
 they can start, watch and wait for terminals of their own.
+
+`report` is for what cannot write to the terminal itself, such as the hooks a
+coding agent runs in the background: call it from a hook when the agent starts
+working, waits for your approval or finishes, and the terminal shows it like
+any other status. Outside a diptych-core terminal it does nothing, so the same
+hooks work everywhere.
 
 After a reboot your terminals come back with their names and folders. Shells
 start again on their own. Other programs wait until you choose: `resume <id>`

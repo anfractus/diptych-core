@@ -98,7 +98,7 @@ Each message is one line of JSON-RPC 2.0, ended by `\n`. Requests without an
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"hello","params":{"client":"my-tool"}}
-{"jsonrpc":"2.0","id":1,"result":{"protocol":1,"version":"0.2.0","pid":4242,"features":["attach","labels","status","events","resume","commands","files","watch","history"]}}
+{"jsonrpc":"2.0","id":1,"result":{"protocol":1,"version":"0.2.0","pid":4242,"features":["attach","labels","status","events","resume","commands","files","watch","history","report"]}}
 ```
 
 **Compatibility rule.** Within a protocol generation, fields are only added,
@@ -116,6 +116,7 @@ not know. A breaking change starts a new generation.
 | `terminal.read` | `id`, `lines?`, `format?` (`text` or `vt`) | `text`, `cols`, `rows`, `cursor` |
 | `terminal.write` | `id`, `text` | `{}` |
 | `terminal.resize` | `id`, `cols`, `rows` | `{}` |
+| `terminal.report` | `id`, `report` | `{}` |
 | `terminal.kill` | `id` | `{}` |
 | `terminal.attach` | `id`, `cols?`, `rows?`, `history?` | terminal, then frames |
 | `terminal.resume` | `id`, `shell?` | terminal |
@@ -360,6 +361,16 @@ text. The rules that keep the records honest:
 `since` is when the record took its current state, in milliseconds since the
 Unix epoch. After a server restart the records are rebuilt from the output the
 holder kept.
+
+What cannot write to the terminal, such as a hook another program runs in the
+background, sends the same report with `terminal.report`: `report` is the text
+after `7501;`, such as `state=working:msg=QnVpbGRpbmc=`, and the same rules
+apply. A report that would be dropped from the output is refused with -32602,
+and a terminal whose program ended or waits to run again with -32002. These
+reports are not in the kept output, so they are not rebuilt after a server
+restart. From the command line, `diptych-core report <state> [message]` sends
+one for the terminal it runs in (`DIPTYCH_CORE_TERMINAL_ID`), and does nothing
+outside a terminal. The server says `report` among its features.
 
 ## Coming back after a restart
 

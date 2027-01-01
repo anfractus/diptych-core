@@ -54,6 +54,11 @@ enum Cmd {
     },
     Prune,
     Exited(Option<i32>),
+    /// A status report sent through the API instead of the output.
+    Report {
+        report: Vec<u8>,
+        reply: oneshot::Sender<()>,
+    },
 }
 
 /// What other threads may read without asking the screen thread.
@@ -209,6 +214,15 @@ impl Screen {
         }
     }
 
+    /// Applies a status report (the text after `7501;`) as if the program had
+    /// written it, once the output before it is taken in.
+    pub async fn report(&self, report: Vec<u8>) {
+        let (reply, rx) = oneshot::channel();
+        if self.cmds.send(Cmd::Report { report, reply }).is_ok() {
+            let _ = rx.await;
+        }
+    }
+
     pub fn title(&self) -> Option<String> {
         self.live.lock().unwrap().title.clone()
     }
@@ -308,6 +322,13 @@ impl ScreenThread {
                     }
                     drop(live);
                     (self.notify)(Change::Exited);
+                }
+                Cmd::Report { report, reply } => {
+                    // Only a program that still runs has anything to report.
+                    if self.exit.is_none() && self.book.apply_report(&report, now_millis()) {
+                        self.publish_status();
+                    }
+                    let _ = reply.send(());
                 }
             }
         }

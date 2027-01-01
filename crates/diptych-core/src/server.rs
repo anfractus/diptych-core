@@ -30,15 +30,16 @@ use crate::paths::Paths;
 use crate::platform;
 use crate::protocol::{
     AttachParams, Empty, Event, ExitEvent, FileReadParams, FileWriteParams, HelloResult, IdParams,
-    ListParams, ListResult, PROTOCOL, PathParams, ReadParams, Request, ResizeParams, Response,
-    ResumeInfo, ResumeParams, RpcError, RunParams, StartParams, StopParams, SubscribeParams,
-    TerminalInfo, TerminalStatus, WatchParams, WatchResult, WriteParams, attach, error as code,
+    ListParams, ListResult, PROTOCOL, PathParams, ReadParams, ReportParams, Request, ResizeParams,
+    Response, ResumeInfo, ResumeParams, RpcError, RunParams, StartParams, StopParams,
+    SubscribeParams, TerminalInfo, TerminalStatus, WatchParams, WatchResult, WriteParams, attach,
+    error as code,
 };
 use crate::restore::{self, Record, Saved};
 use crate::resume::{self, Token, Verdict};
 use crate::screen::{AttachMsg, Change, Hooks, Notify, OnResume, Respond, Screen};
 use crate::watches::{self, Watch};
-use crate::{commands, files};
+use crate::{commands, files, status};
 
 const DEFAULT_COLS: u16 = 80;
 const DEFAULT_ROWS: u16 = 24;
@@ -701,7 +702,7 @@ impl Core {
                 pid: std::process::id(),
                 features: [
                     "attach", "labels", "status", "events", "resume", "commands", "files", "watch",
-                    "history",
+                    "history", "report",
                 ]
                 .map(str::to_owned)
                 .to_vec(),
@@ -746,6 +747,20 @@ impl Core {
                 let id = parse_id(&params.id)?;
                 self.running(id)?;
                 self.resize(id, params.cols, params.rows);
+                to_value(Empty {})
+            }
+            "terminal.report" => {
+                let params: ReportParams = parse(params)?;
+                let id = parse_id(&params.id)?;
+                self.running(id)?;
+                // The report's text is the program's: never in an error or a log.
+                if !status::is_valid_report(params.report.as_bytes()) {
+                    return Err(RpcError::new(
+                        code::INVALID_PARAMS,
+                        "not a program status report (OSC 7501)",
+                    ));
+                }
+                self.screen(id)?.report(params.report.into_bytes()).await;
                 to_value(Empty {})
             }
             "terminal.kill" => {

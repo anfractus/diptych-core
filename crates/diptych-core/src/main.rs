@@ -12,15 +12,16 @@ use diptych_core::client::{self, Client, NotRunning};
 use diptych_core::frame;
 use diptych_core::ipc::BoxStream;
 use diptych_core::machines::{self, Machine, Os, Session, System};
-use diptych_core::paths::Paths;
+use diptych_core::paths::{Paths, TERMINAL_ID_ENV};
 use diptych_core::platform::{self, InputReader, RESET_MODES, RawTerminal};
 use diptych_core::protocol::{
     AttachParams, Empty, Event, ExitEvent, IdParams, ListParams, ListResult, ProgramState,
-    ProgramStatus, ReadFormat, ReadParams, ReadResult, ResumeParams, StartParams, StopParams,
-    TerminalInfo, TerminalStatus, attach,
+    ProgramStatus, ReadFormat, ReadParams, ReadResult, ReportParams, ResumeParams, StartParams,
+    StopParams, TerminalInfo, TerminalStatus, attach,
 };
 use diptych_core::releases;
 use diptych_core::resume;
+use diptych_core::status;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
@@ -99,6 +100,33 @@ enum Command {
         /// Give up after this many seconds
         #[arg(long, value_name = "SECONDS")]
         timeout: Option<u64>,
+    },
+    /// Report what the program in this terminal is doing, as OSC 7501 would
+    ///
+    /// For programs that cannot write to their terminal, such as hooks that
+    /// another program runs in the background. It reports for the terminal it
+    /// runs in; outside a diptych-core terminal it does nothing, so hooks can
+    /// call it anywhere.
+    Report {
+        /// idle, working, done, blocked or error; clear removes the report
+        state: String,
+        /// What is going on, shown as plain text on one line
+        message: Option<String>,
+        /// The program's name
+        #[arg(long)]
+        app: Option<String>,
+        /// How far along it is, from 0 to 100, while working or blocked
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+        progress: Option<u8>,
+        /// What a blocked program waits for: permission, question or auth
+        #[arg(long)]
+        kind: Option<String>,
+        /// Report on one of several things, such as deploy or deploy/db
+        #[arg(long)]
+        id: Option<String>,
+        /// The terminal to report for, instead of the one this runs in
+        #[arg(long)]
+        terminal: Option<String>,
     },
     /// Control the background server
     Server {
@@ -379,6 +407,44 @@ async fn client_command(paths: &Paths, command: Command) -> Result<i32> {
                 }
             })
         }
+        Command::Report {
+            state,
+            message,
+            app,
+            progress,
+            kind,
+            id,
+            terminal,
+        } => {
+            let terminal = terminal.or_else(|| {
+                std::env::var(TERMINAL_ID_ENV)
+                    .ok()
+                    .filter(|t| !t.is_empty())
+            });
+            let report = report_text(
+                &state,
+                message.as_deref(),
+                app.as_deref(),
+                progress,
+                kind.as_deref(),
+                id.as_deref(),
+            )?;
+            // Not in a terminal of diptych-core: nothing to report to.
+            let Some(terminal) = terminal else {
+                return Ok(0);
+            };
+            let mut client = Client::connect(paths, false).await?;
+            let _: Empty = client
+                .call(
+                    "terminal.report",
+                    ReportParams {
+                        id: terminal,
+                        report,
+                    },
+                )
+                .await?;
+            Ok(0)
+        }
         Command::Server { action } => server_command(paths, action).await,
         Command::Schema
         | Command::Holder
@@ -389,6 +455,84 @@ async fn client_command(paths: &Paths, command: Command) -> Result<i32> {
             unreachable!()
         }
     }
+}
+
+/// Longest message a report may carry, in bytes.
+const MAX_REPORT_MESSAGE: usize = 2048;
+
+/// The text of an OSC 7501 report, after `7501;`, from the report command's arguments.
+fn report_text(
+    state: &str,
+    message: Option<&str>,
+    app: Option<&str>,
+    progress: Option<u8>,
+    kind: Option<&str>,
+    id: Option<&str>,
+) -> Result<String> {
+    if !["idle", "working", "done", "blocked", "error", "clear"].contains(&state) {
+        bail!("unknown state {state}; use idle, working, done, blocked, error or clear");
+    }
+    if let Some(kind) = kind
+        && !["permission", "question", "auth"].contains(&kind)
+    {
+        bail!("unknown kind {kind}; use permission, question or auth");
+    }
+    // A pair the report cannot carry would be left out without a word: say so here.
+    if app.is_some_and(|a| !is_report_name(a, 32)) {
+        bail!("--app takes up to 32 letters, digits and _ . + -");
+    }
+    if id.is_some_and(|i| {
+        i.len() > 128 || i.split('/').count() > 8 || !i.split('/').all(|s| is_report_name(s, 32))
+    }) {
+        bail!("--id takes up to 8 parts split by /, each up to 32 letters, digits and _ . + -");
+    }
+    let mut report = format!("state={state}");
+    let mut add = |key: &str, value: Option<String>| {
+        if let Some(value) = value {
+            report.push_str(&format!(":{key}={value}"));
+        }
+    };
+    add("id", id.map(str::to_owned));
+    if state != "clear" {
+        add("app", app.map(str::to_owned));
+        add("progress", progress.map(|p| p.to_string()));
+        add("kind", kind.map(str::to_owned));
+        add(
+            "msg",
+            message
+                .map(one_line)
+                .filter(|m| !m.is_empty())
+                .map(|m| resume::encode_base64(m.as_bytes())),
+        );
+    }
+    if !status::is_valid_report(report.as_bytes()) {
+        bail!("the report would not be taken");
+    }
+    Ok(report)
+}
+
+/// A name in a report, such as an app or a part of an id.
+fn is_report_name(name: &str, max: usize) -> bool {
+    !name.is_empty()
+        && name.len() <= max
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'+' | b'-'))
+}
+
+/// A message on one line, without control characters, cut to what a report carries.
+fn one_line(message: &str) -> String {
+    let flat: String = message
+        .split(char::is_control)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut end = flat.len().min(MAX_REPORT_MESSAGE);
+    while !flat.is_char_boundary(end) {
+        end -= 1;
+    }
+    flat[..end].to_owned()
 }
 
 /// Runs the command on another machine: the same command line, passed to
@@ -408,7 +552,9 @@ fn forward(paths: &Paths, name: &str, command: &Command) -> Result<i32> {
         | Command::Remote { .. }
         | Command::Server {
             action: ServerAction::Run,
-        } => bail!("--on works with run, ls, attach, read, kill, resume, wait, server and connect"),
+        } => bail!(
+            "--on works with run, ls, attach, read, kill, resume, wait, report, server and connect"
+        ),
         _ => Session::Command,
     };
     let machine = machines::find(paths, name)?;

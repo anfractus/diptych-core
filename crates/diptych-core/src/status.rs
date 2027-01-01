@@ -26,6 +26,8 @@ const MAX_SEGMENT: usize = 32;
 const MAX_DEPTH: usize = 8;
 /// Records kept per terminal; the least recently updated one makes room.
 pub const MAX_RECORDS: usize = 256;
+/// The bytes around a report in `ESC ] 7501 ; report ESC \`.
+const SEQUENCE_FRAME: usize = 9;
 
 #[derive(Debug, Default)]
 pub struct StatusBook {
@@ -86,6 +88,12 @@ impl StatusBook {
         }
     }
 
+    /// Applies a report that came without its escape sequence, through the
+    /// API, under the same rules as one a program wrote.
+    pub fn apply_report(&mut self, report: &[u8], now: u64) -> bool {
+        self.apply(report, report.len() + SEQUENCE_FRAME, now)
+    }
+
     /// The program ended, or the shell started a new prompt: whatever was
     /// still working or waiting on the user is over.
     pub fn end_activity(&mut self) -> bool {
@@ -133,6 +141,11 @@ impl StatusBook {
             .retain(|key, _| key != id && !is_below(key, id));
         self.records.len() != before
     }
+}
+
+/// Whether a report that came without its escape sequence would be taken.
+pub fn is_valid_report(report: &[u8]) -> bool {
+    parse(report, report.len() + SEQUENCE_FRAME, 0).is_some()
 }
 
 fn is_below(key: &str, parent: &str) -> bool {
@@ -326,6 +339,37 @@ mod tests {
         assert!(decode_base64("aGk==").is_none());
         assert!(decode_base64("a").is_none());
         assert!(decode_base64("a*b=").is_none());
+    }
+
+    #[test]
+    fn reports_through_the_api_follow_the_same_rules() {
+        let body = format!("state=blocked:kind=permission:msg={}", b64("Approve?"));
+        assert!(is_valid_report(body.as_bytes()));
+        let mut book = StatusBook::default();
+        assert!(book.apply_report(body.as_bytes(), 1000));
+        assert_eq!(book.list()[0].kind, Some(BlockedKind::Permission));
+        assert!(is_valid_report(b"state=clear"));
+        for bad in [
+            "state=sleeping",
+            "msg=aGk",
+            "state=done:id=a//b",
+            "state=done:msg=a",
+        ] {
+            assert!(!is_valid_report(bad.as_bytes()), "{bad}");
+        }
+        // The length limit counts the sequence the report would have come in.
+        let long = format!("state=done:title={}", "A".repeat(MAX_SEQUENCE));
+        assert!(!is_valid_report(long.as_bytes()));
+        let fits = format!(
+            "state=done:xx={}",
+            "A".repeat(MAX_SEQUENCE - SEQUENCE_FRAME - 14)
+        );
+        assert!(is_valid_report(fits.as_bytes()));
+        let over = format!(
+            "state=done:xx={}",
+            "A".repeat(MAX_SEQUENCE - SEQUENCE_FRAME - 13)
+        );
+        assert!(!is_valid_report(over.as_bytes()));
     }
 
     #[test]

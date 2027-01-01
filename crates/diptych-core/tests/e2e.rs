@@ -14,9 +14,9 @@ use diptych_core::paths::Paths;
 use diptych_core::protocol::{
     AttachParams, BlockedKind, Empty, Encoding, Event, ExitEvent, FileInfo, FileKind,
     FileReadParams, FileReadResult, FileWriteParams, FolderList, IdParams, ListParams, ListResult,
-    PathParams, ProgramState, ReadParams, ReadResult, ResizeParams, ResumeParams, RpcError,
-    RunParams, RunResult, StartParams, TerminalInfo, TerminalStatus, WatchEvent, WatchParams,
-    WriteParams, attach, error as code,
+    PathParams, ProgramState, ReadParams, ReadResult, ReportParams, ResizeParams, ResumeParams,
+    RpcError, RunParams, RunResult, StartParams, TerminalInfo, TerminalStatus, WatchEvent,
+    WatchParams, WriteParams, attach, error as code,
 };
 use tokio::io::{BufReader, ReadHalf, WriteHalf};
 
@@ -853,6 +853,138 @@ async fn programs_report_their_status() {
         matches!(e, Event::Removed { .. })
     })
     .await;
+}
+
+/// Runs `diptych-core report` as a hook in terminal `terminal` would, or outside any terminal.
+fn report(env: &Env, terminal: Option<&str>, args: &[&str]) -> Output {
+    let mut cmd = Command::new(EXE);
+    cmd.arg("report")
+        .args(args)
+        .env("DIPTYCH_CORE_HOME", &env.paths.home)
+        .env_remove("DIPTYCH_CORE_TERMINAL_ID");
+    if let Some(terminal) = terminal {
+        cmd.env("DIPTYCH_CORE_TERMINAL_ID", terminal);
+    }
+    cmd.output().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn programs_report_from_outside_their_output() {
+    let env = Env::new();
+    let mut client = env.client().await;
+    let mut events = env.client().await;
+    events.subscribe().await.unwrap();
+    let term = start(&mut client, None).await;
+    wait_for(&mut client, &term.id, "ready").await;
+
+    // A hook in the terminal reports for it; the message is kept on one line.
+    let out = report(
+        &env,
+        Some(&term.id),
+        &[
+            "blocked",
+            "Approve\nthis? 🙂",
+            "--app",
+            "agent",
+            "--kind",
+            "permission",
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let Event::Changed { terminal } = wait_event(&mut events, &term.id, |e| {
+        main_state(e) == Some(ProgramState::Blocked)
+    })
+    .await
+    else {
+        panic!("expected a change");
+    };
+    let main = &terminal.program_status[0];
+    assert_eq!(main.app.as_deref(), Some("agent"));
+    assert_eq!(main.kind, Some(BlockedKind::Permission));
+    assert_eq!(main.msg.as_deref(), Some("Approve this? 🙂"));
+
+    let out = report(
+        &env,
+        Some(&term.id),
+        &["working", "--progress", "60", "--id", "build"],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let info = wait_info(&mut client, &term.id, "the child record", |i| {
+        i.program_status.len() == 2
+    })
+    .await;
+    assert_eq!(info.program_status[1].id.as_deref(), Some("build"));
+    assert_eq!(info.program_status[1].progress, Some(60));
+    assert_eq!(info.program_status[1].app.as_deref(), Some("agent"));
+
+    // Outside a terminal there is nothing to report to, and that is fine.
+    let out = report(&env, None, &["done"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(get(&mut client, &term.id).await.program_status.len(), 2);
+
+    // Wrong arguments are refused before anything is sent.
+    let out = report(&env, Some(&term.id), &["sleeping"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unknown state sleeping"));
+    let out = report(&env, Some(&term.id), &["done", "--app", "two words"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--app takes"),
+        "{out:?}"
+    );
+
+    // The API checks reports as it checks the output, and never repeats them.
+    let err = client
+        .call::<_, Empty>(
+            "terminal.report",
+            ReportParams {
+                id: term.id.clone(),
+                report: "state=done:msg=secret!".to_owned(),
+            },
+        )
+        .await;
+    assert!(err.is_ok(), "a malformed pair is skipped, as in the output");
+    let err = client
+        .call::<_, Empty>(
+            "terminal.report",
+            ReportParams {
+                id: term.id.clone(),
+                // "secret" and a control character: dropped, as in the output.
+                report: "state=done:msg=c2VjcmV0Bw==".to_owned(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(!err.to_string().contains("c2VjcmV0"), "{err}");
+    assert_eq!(rpc_code(err), code::INVALID_PARAMS);
+    let err = client
+        .call::<_, Empty>(
+            "terminal.report",
+            ReportParams {
+                id: "424242".to_owned(),
+                report: "state=done".to_owned(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(rpc_code(err), code::NOT_FOUND);
+
+    let out = report(&env, Some(&term.id), &["clear"]);
+    assert!(out.status.success(), "{out:?}");
+    wait_info(&mut client, &term.id, "no records", |i| {
+        i.program_status.is_empty()
+    })
+    .await;
+
+    // A program that ended has nothing more to say.
+    write(&mut client, &term.id, "exit 0\r").await;
+    wait_exited(&mut client, &term.id).await;
+    let out = report(&env, Some(&term.id), &["done"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("has ended"),
+        "{out:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

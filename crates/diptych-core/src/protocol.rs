@@ -310,6 +310,14 @@ pub struct WriteParams {
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ReportParams {
+    pub id: String,
+    /// A status report as a program writes it after `ESC ] 7501 ;`, such as
+    /// `state=working:msg=QnVpbGRpbmc=`; the same rules apply.
+    pub report: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ResizeParams {
     pub id: String,
     pub cols: u16,
@@ -590,6 +598,7 @@ pub fn schema() -> Value {
             "terminal.read": method::<ReadParams, ReadResult>("Read a terminal's screen and history."),
             "terminal.write": method::<WriteParams, Empty>("Send input to a terminal's program."),
             "terminal.resize": method::<ResizeParams, Empty>("Change a terminal's size."),
+            "terminal.report": method::<ReportParams, Empty>("Report what a terminal's program is doing, as the program would with OSC 7501."),
             "terminal.kill": method::<IdParams, Empty>("End a terminal's program and forget the terminal."),
             "terminal.attach": method::<AttachParams, TerminalInfo>("Stream a terminal. After the result the connection carries binary frames."),
             "terminal.resume": method::<ResumeParams, TerminalInfo>("Run a waiting terminal's command again, or the user's shell in its place."),
