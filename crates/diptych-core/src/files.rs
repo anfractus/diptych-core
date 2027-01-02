@@ -127,10 +127,21 @@ pub fn restore(path: &Path) -> Result<FileInfo, RpcError> {
             format!("cannot put back {} from the Trash: {e}", path.display()),
         )
     };
+    // The Trash keeps where things were in the system's own spelling, which
+    // may not be the one asked with (a short `RUNNER~1` on Windows): failing
+    // that, the folder is compared as the system resolves it.
+    let name = path.file_name().map(Path::new);
+    let folder = path.parent().and_then(|p| fs::canonicalize(p).ok());
+    let was_here = |item: &trash::TrashItem| {
+        same_path(&item.original_path(), path)
+            || (name.is_some_and(|n| same_path(Path::new(&item.name), n))
+                && folder.is_some()
+                && fs::canonicalize(&item.original_parent).ok() == folder)
+    };
     let item = trash::os_limited::list()
         .map_err(in_trash)?
         .into_iter()
-        .filter(|item| same_path(&item.original_path(), path))
+        .filter(|item| was_here(item))
         .max_by_key(|item| item.time_deleted)
         .ok_or_else(|| {
             RpcError::new(
@@ -160,6 +171,7 @@ fn inside(from: &Path, to: &Path) -> bool {
 }
 
 /// The same path, as the system compares them: without regard to case on Windows.
+#[cfg(not(target_os = "macos"))]
 fn same_path(a: &Path, b: &Path) -> bool {
     if cfg!(windows) {
         a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
