@@ -1,4 +1,5 @@
-//! Files and folders for clients: read, write in one step, list and describe.
+//! Files and folders for clients: read, write in one step, list and describe;
+//! create folders, rename, copy, and move to the Trash and back.
 //!
 //! Paths are absolute, or relative to the home folder of the account the
 //! server runs as, so a client can name files on another machine without
@@ -17,6 +18,169 @@ use crate::protocol::{
     Encoding, FileEntry, FileInfo, FileKind, FileReadParams, FileReadResult, FileWriteParams,
     FolderList, RpcError,
 };
+
+/// Creates a folder. Its folder must exist, and nothing may be at `path` yet.
+pub fn mkdir(path: &Path) -> Result<FileInfo, RpcError> {
+    match fs::create_dir(path) {
+        Ok(()) => stat(path),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(taken(path)),
+        Err(e) => Err(failed(path, "create", e)),
+    }
+}
+
+/// Renames or moves a file or folder on the same drive, never over anything.
+/// A new case for the same name is a rename too, where names ignore case.
+pub fn rename(from: &Path, to: &Path) -> Result<FileInfo, RpcError> {
+    fs::symlink_metadata(from).map_err(|e| failed(from, "move", e))?;
+    if inside(from, to) {
+        return Err(into_itself(from));
+    }
+    if fs::symlink_metadata(to).is_ok() && !same_entry(from, to) {
+        return Err(taken(to));
+    }
+    fs::rename(from, to).map_err(|e| failed(from, "move", e))?;
+    stat(to)
+}
+
+/// Copies a file, or a folder with everything in it, never over anything.
+/// A link is copied as a link. What a failed copy made is taken away again.
+pub fn copy(from: &Path, to: &Path) -> Result<FileInfo, RpcError> {
+    let meta = fs::symlink_metadata(from).map_err(|e| failed(from, "copy", e))?;
+    if meta.is_dir() && (inside(from, to) || from == to) {
+        return Err(into_itself(from));
+    }
+    if fs::symlink_metadata(to).is_ok() {
+        return Err(taken(to));
+    }
+    if meta.is_dir() && !meta.is_symlink() {
+        match fs::create_dir(to) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(taken(to)),
+            Err(e) => return Err(failed(to, "create", e)),
+        }
+        if let Err(e) = copy_children(from, to) {
+            let _ = fs::remove_dir_all(to);
+            return Err(failed(from, "copy", e));
+        }
+    } else if let Err(e) = copy_one(from, to, &meta) {
+        let _ = fs::remove_file(to);
+        return Err(failed(from, "copy", e));
+    }
+    stat(to)
+}
+
+fn copy_children(from: &Path, to: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let source = entry.path();
+        let target = to.join(entry.file_name());
+        let meta = fs::symlink_metadata(&source)?;
+        if meta.is_dir() && !meta.is_symlink() {
+            fs::create_dir(&target)?;
+            copy_children(&source, &target)?;
+        } else {
+            copy_one(&source, &target, &meta)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies a file, or a link as a link.
+fn copy_one(from: &Path, to: &Path, meta: &Metadata) -> io::Result<()> {
+    if meta.is_symlink() {
+        let target = fs::read_link(from)?;
+        #[cfg(unix)]
+        return std::os::unix::fs::symlink(target, to);
+        #[cfg(windows)]
+        return if fs::metadata(from).is_ok_and(|m| m.is_dir()) {
+            std::os::windows::fs::symlink_dir(target, to)
+        } else {
+            std::os::windows::fs::symlink_file(target, to)
+        };
+    }
+    fs::copy(from, to).map(|_| ())
+}
+
+/// Moves a file or folder to the Trash, or the Recycle Bin on Windows. What
+/// cannot go there, such as a file on a network drive, stays where it is and
+/// the call fails: nothing is ever deleted for good.
+pub fn trash(path: &Path) -> Result<(), RpcError> {
+    fs::symlink_metadata(path).map_err(|e| failed(path, "move to the Trash", e))?;
+    trash::delete(path).map_err(|e| {
+        RpcError::new(
+            code::FILE_FAILED,
+            format!("cannot move {} to the Trash: {e}", path.display()),
+        )
+    })
+}
+
+/// Puts back what was last moved to the Trash from `path`, if nothing is
+/// there now.
+#[cfg(not(target_os = "macos"))]
+pub fn restore(path: &Path) -> Result<FileInfo, RpcError> {
+    if fs::symlink_metadata(path).is_ok() {
+        return Err(taken(path));
+    }
+    let in_trash = |e: trash::Error| {
+        RpcError::new(
+            code::FILE_FAILED,
+            format!("cannot put back {} from the Trash: {e}", path.display()),
+        )
+    };
+    let item = trash::os_limited::list()
+        .map_err(in_trash)?
+        .into_iter()
+        .filter(|item| same_path(&item.original_path(), path))
+        .max_by_key(|item| item.time_deleted)
+        .ok_or_else(|| {
+            RpcError::new(
+                code::NOT_FOUND,
+                format!("nothing from {} is in the Trash", path.display()),
+            )
+        })?;
+    trash::os_limited::restore_all([item]).map_err(in_trash)?;
+    stat(path)
+}
+
+/// The Trash on macOS cannot be read back this way: the Finder puts things back.
+#[cfg(target_os = "macos")]
+pub fn restore(path: &Path) -> Result<FileInfo, RpcError> {
+    Err(RpcError::new(
+        code::FILE_FAILED,
+        format!(
+            "cannot put back {} here: on macOS, the Finder puts things back from the Trash",
+            path.display()
+        ),
+    ))
+}
+
+/// Is `to` inside the folder `from`?
+fn inside(from: &Path, to: &Path) -> bool {
+    to != from && to.starts_with(from)
+}
+
+/// The same path, as the system compares them: without regard to case on Windows.
+fn same_path(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    } else {
+        a == b
+    }
+}
+
+/// Two names for one entry, told apart only by case, where names ignore case.
+fn same_entry(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+        && matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+}
+
+fn taken(path: &Path) -> RpcError {
+    RpcError::new(code::CHANGED, format!("{} already exists", path.display()))
+}
+
+fn into_itself(path: &Path) -> RpcError {
+    invalid(format!("{} cannot go inside itself", path.display()))
+}
 
 /// The most a single read returns.
 pub const MAX_READ: u64 = 4 << 20;

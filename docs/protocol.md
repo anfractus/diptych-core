@@ -98,7 +98,7 @@ Each message is one line of JSON-RPC 2.0, ended by `\n`. Requests without an
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"hello","params":{"client":"my-tool"}}
-{"jsonrpc":"2.0","id":1,"result":{"protocol":1,"version":"0.3.0","pid":4242,"features":["attach","labels","status","events","resume","commands","files","watch","history","report"]}}
+{"jsonrpc":"2.0","id":1,"result":{"protocol":1,"version":"0.3.0","pid":4242,"features":["attach","labels","status","events","resume","commands","files","watch","history","report","file-actions"]}}
 ```
 
 **Compatibility rule.** Within a protocol generation, fields are only added,
@@ -127,6 +127,11 @@ not know. A breaking change starts a new generation.
 | `file.write` | `path`, `content`, `encoding?`, `create_folders?`, `create_new?`, `if_modified?` | file |
 | `file.list` | `path` | `path`, `entries`, `truncated` |
 | `file.stat` | `path` | file |
+| `file.mkdir` | `path` | file |
+| `file.rename` | `path`, `to` | file |
+| `file.copy` | `path`, `to` | file |
+| `file.trash` | `path` | `{}` |
+| `file.restore` | `path` | file |
 | `file.watch` | `paths`, `recursive?` | `paths`, then changes |
 
 Without `argv`, `terminal.start` runs the user's shell. Without `cwd` it starts in
@@ -237,6 +242,22 @@ system does not know it.
   listing `.` tells where the home folder is. At most 20000 entries are listed, and `truncated` says when there
   were more.
 - `file.stat` describes a path without following a link.
+- `file.mkdir` creates one folder; the folder it goes in must exist.
+- `file.rename` renames or moves a file or folder to `to`, on the same drive.
+  Where names ignore case, a new case for the same name is a rename too.
+- `file.copy` copies a file, or a folder with everything in it, to `to`. A
+  link is copied as a link. If the copy fails, what it made is taken away.
+- `file.mkdir`, `file.rename` and `file.copy` never replace anything: what is
+  already at the path, or at `to`, is error -32006. A folder moved or copied
+  into itself is error -32602.
+- `file.trash` moves a file or folder to the Trash, or the Recycle Bin on
+  Windows. Nothing is ever deleted for good: what cannot go there, such as a
+  file on a network drive or one too large for the Recycle Bin, stays where it
+  is, and the call fails with error -32007.
+- `file.restore` puts back what was last moved to the Trash from `path`. What
+  is at `path` now stays (error -32006), and nothing from it in the Trash is
+  error -32001. On macOS it is error -32007: there the Finder puts things back.
+- The server says `file-actions` among its features when it has these five.
 
 Something missing is error -32001, and a path that cannot be read or written,
 such as a folder given to `file.read` or a file the account may not open, is

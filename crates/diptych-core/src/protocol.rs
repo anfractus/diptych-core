@@ -453,6 +453,15 @@ pub struct PathParams {
     pub path: String,
 }
 
+/// A file or folder and where it goes.
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct MoveParams {
+    /// The file or folder: an absolute path, or one relative to the home folder.
+    pub path: String,
+    /// Where it goes, the same way. Nothing may be there yet.
+    pub to: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FileKind {
@@ -607,6 +616,11 @@ pub fn schema() -> Value {
             "file.write": method::<FileWriteParams, FileInfo>("Replace a file's content in one step."),
             "file.list": method::<PathParams, FolderList>("List a folder."),
             "file.stat": method::<PathParams, FileInfo>("Describe a file, folder or link, without following a link."),
+            "file.mkdir": method::<PathParams, FileInfo>("Create a folder. Its folder must exist, and nothing may be at the path yet."),
+            "file.rename": method::<MoveParams, FileInfo>("Rename or move a file or folder on the same drive. Nothing may be where it goes."),
+            "file.copy": method::<MoveParams, FileInfo>("Copy a file, or a folder with everything in it. Nothing may be where it goes."),
+            "file.trash": method::<PathParams, Empty>("Move a file or folder to the Trash, or the Recycle Bin on Windows. What cannot go there stays where it is, and the call fails."),
+            "file.restore": method::<PathParams, FileInfo>("Put back what was last moved to the Trash from this path. Not on macOS."),
             "file.watch": method::<WatchParams, WatchResult>("Watch files and folders. After the result the connection carries `event` notifications about them."),
             "events.subscribe": method::<SubscribeParams, Empty>("Receive events. After the result the connection carries `event` notifications."),
             "server.stop": method::<StopParams, Empty>("Stop the server. Terminals keep running unless `all` is set; with `keep` too, they come back the next time it starts."),

@@ -14,9 +14,9 @@ use diptych_core::paths::Paths;
 use diptych_core::protocol::{
     AttachParams, BlockedKind, Empty, Encoding, Event, ExitEvent, FileInfo, FileKind,
     FileReadParams, FileReadResult, FileWriteParams, FolderList, IdParams, ListParams, ListResult,
-    PathParams, ProgramState, ReadParams, ReadResult, ReportParams, ResizeParams, ResumeParams,
-    RpcError, RunParams, RunResult, StartParams, TerminalInfo, TerminalStatus, WatchEvent,
-    WatchParams, WriteParams, attach, error as code,
+    MoveParams, PathParams, ProgramState, ReadParams, ReadResult, ReportParams, ResizeParams,
+    ResumeParams, RpcError, RunParams, RunResult, StartParams, TerminalInfo, TerminalStatus,
+    WatchEvent, WatchParams, WriteParams, attach, error as code,
 };
 use tokio::io::{BufReader, ReadHalf, WriteHalf};
 
@@ -1789,6 +1789,174 @@ async fn files_are_read_written_and_listed() {
         .await
         .unwrap_err();
     assert_eq!(rpc_code(err), code::INVALID_PARAMS);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_are_made_renamed_copied_and_trashed() {
+    let env = Env::without_server();
+    let mut client = env.start_and_connect().await;
+    assert!(client.hello.features.iter().any(|f| f == "file-actions"));
+    let root = env.dir.path().join("actions");
+    std::fs::create_dir_all(root.join("src/deep")).unwrap();
+    std::fs::write(root.join("src/a.txt"), "alpha").unwrap();
+    std::fs::write(root.join("src/deep/b.txt"), "beta").unwrap();
+    let path = |name: &str| root.join(name).to_string_lossy().into_owned();
+    let at = |name: &str| PathParams { path: path(name) };
+    let moving = |from: &str, to: &str| MoveParams {
+        path: path(from),
+        to: path(to),
+    };
+    let names = |folder: &str| {
+        let mut names: Vec<String> = std::fs::read_dir(root.join(folder))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+
+    // A folder is made once, in a folder that is there.
+    let info: FileInfo = client.call("file.mkdir", at("docs")).await.unwrap();
+    assert_eq!(info.kind, FileKind::Folder);
+    let err = client
+        .call::<_, FileInfo>("file.mkdir", at("docs"))
+        .await
+        .unwrap_err();
+    assert_eq!(rpc_code(err), code::CHANGED);
+    let err = client
+        .call::<_, FileInfo>("file.mkdir", at("none/docs"))
+        .await
+        .unwrap_err();
+    assert_eq!(rpc_code(err), code::NOT_FOUND);
+
+    // A rename never goes over anything, and a folder never into itself.
+    let info: FileInfo = client
+        .call("file.rename", moving("src/a.txt", "src/first.txt"))
+        .await
+        .unwrap();
+    assert_eq!(info.size, 5);
+    assert_eq!(names("src"), ["deep", "first.txt"]);
+    let err = client
+        .call::<_, FileInfo>("file.rename", moving("src/first.txt", "src/deep/b.txt"))
+        .await
+        .unwrap_err();
+    assert_eq!(rpc_code(err), code::CHANGED);
+    assert_eq!(
+        std::fs::read_to_string(root.join("src/deep/b.txt")).unwrap(),
+        "beta"
+    );
+    let err = client
+        .call::<_, FileInfo>("file.rename", moving("src", "src/deep/src"))
+        .await
+        .unwrap_err();
+    assert_eq!(rpc_code(err), code::INVALID_PARAMS);
+    let err = client
+        .call::<_, FileInfo>("file.rename", moving("missing", "elsewhere"))
+        .await
+        .unwrap_err();
+    assert_eq!(rpc_code(err), code::NOT_FOUND);
+    let _: FileInfo = client
+        .call("file.rename", moving("src/first.txt", "docs/first.txt"))
+        .await
+        .unwrap();
+    assert_eq!(names("docs"), ["first.txt"]);
+    // Where names ignore case, a new case for the same name is a rename too.
+    #[cfg(windows)]
+    {
+        let _: FileInfo = client
+            .call("file.rename", moving("docs/first.txt", "docs/First.txt"))
+            .await
+            .unwrap();
+        assert_eq!(names("docs"), ["First.txt"]);
+        let _: FileInfo = client
+            .call("file.rename", moving("docs/First.txt", "docs/first.txt"))
+            .await
+            .unwrap();
+    }
+
+    // A folder's copy has everything in it, and the folder stays.
+    let info: FileInfo = client
+        .call("file.copy", moving("src", "src copy"))
+        .await
+        .unwrap();
+    assert_eq!(info.kind, FileKind::Folder);
+    assert_eq!(
+        std::fs::read_to_string(root.join("src copy/deep/b.txt")).unwrap(),
+        "beta"
+    );
+    assert!(root.join("src/deep/b.txt").exists());
+    let _: FileInfo = client
+        .call("file.copy", moving("docs/first.txt", "docs/first copy.txt"))
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("docs/first copy.txt")).unwrap(),
+        "alpha"
+    );
+    let err = client
+        .call::<_, FileInfo>("file.copy", moving("docs/first.txt", "docs/first copy.txt"))
+        .await
+        .unwrap_err();
+    assert_eq!(rpc_code(err), code::CHANGED);
+    let err = client
+        .call::<_, FileInfo>("file.copy", moving("src", "src/deep/again"))
+        .await
+        .unwrap_err();
+    assert_eq!(rpc_code(err), code::INVALID_PARAMS);
+    assert_eq!(names("src/deep"), ["b.txt"]);
+    #[cfg(unix)]
+    {
+        // A link is copied as a link.
+        std::os::unix::fs::symlink(root.join("docs/first.txt"), root.join("docs/link")).unwrap();
+        let info: FileInfo = client
+            .call("file.copy", moving("docs/link", "docs/link copy"))
+            .await
+            .unwrap();
+        assert_eq!(info.kind, FileKind::Link);
+    }
+    let err = client
+        .call::<_, FileInfo>(
+            "file.rename",
+            MoveParams {
+                path: path("docs"),
+                to: String::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(rpc_code(err), code::INVALID_PARAMS);
+
+    // The Trash takes a file and, but on macOS, gives it back; what is there now stays.
+    std::fs::write(root.join("docs/old.txt"), "old").unwrap();
+    let _: Empty = client.call("file.trash", at("docs/old.txt")).await.unwrap();
+    assert!(!root.join("docs/old.txt").exists());
+    let err = client
+        .call::<_, Empty>("file.trash", at("docs/old.txt"))
+        .await
+        .unwrap_err();
+    assert_eq!(rpc_code(err), code::NOT_FOUND);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let info: FileInfo = client
+            .call("file.restore", at("docs/old.txt"))
+            .await
+            .unwrap();
+        assert_eq!(info.size, 3);
+        assert_eq!(
+            std::fs::read_to_string(root.join("docs/old.txt")).unwrap(),
+            "old"
+        );
+        let err = client
+            .call::<_, FileInfo>("file.restore", at("docs/old.txt"))
+            .await
+            .unwrap_err();
+        assert_eq!(rpc_code(err), code::CHANGED);
+        let err = client
+            .call::<_, FileInfo>("file.restore", at("docs/never.txt"))
+            .await
+            .unwrap_err();
+        assert_eq!(rpc_code(err), code::NOT_FOUND);
+    }
 }
 
 async fn watch(

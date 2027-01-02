@@ -30,8 +30,8 @@ use crate::paths::Paths;
 use crate::platform;
 use crate::protocol::{
     AttachParams, Empty, Event, ExitEvent, FileReadParams, FileWriteParams, HelloResult, IdParams,
-    ListParams, ListResult, PROTOCOL, PathParams, ReadParams, ReportParams, Request, ResizeParams,
-    Response, ResumeInfo, ResumeParams, RpcError, RunParams, StartParams, StopParams,
+    ListParams, ListResult, MoveParams, PROTOCOL, PathParams, ReadParams, ReportParams, Request,
+    ResizeParams, Response, ResumeInfo, ResumeParams, RpcError, RunParams, StartParams, StopParams,
     SubscribeParams, TerminalInfo, TerminalStatus, WatchParams, WatchResult, WriteParams, attach,
     error as code,
 };
@@ -701,8 +701,17 @@ impl Core {
                 version: crate::VERSION.to_owned(),
                 pid: std::process::id(),
                 features: [
-                    "attach", "labels", "status", "events", "resume", "commands", "files", "watch",
-                    "history", "report",
+                    "attach",
+                    "labels",
+                    "status",
+                    "events",
+                    "resume",
+                    "commands",
+                    "files",
+                    "watch",
+                    "history",
+                    "report",
+                    "file-actions",
                 ]
                 .map(str::to_owned)
                 .to_vec(),
@@ -802,6 +811,49 @@ impl Core {
                 let params: PathParams = parse(params)?;
                 to_value(
                     blocking(move |home| files::stat(&files::resolve(&params.path, home)?)).await?,
+                )
+            }
+            "file.mkdir" => {
+                let params: PathParams = parse(params)?;
+                to_value(
+                    blocking(move |home| files::mkdir(&files::resolve(&params.path, home)?))
+                        .await?,
+                )
+            }
+            "file.rename" => {
+                let params: MoveParams = parse(params)?;
+                to_value(
+                    blocking(move |home| {
+                        files::rename(
+                            &files::resolve(&params.path, home)?,
+                            &files::resolve(&params.to, home)?,
+                        )
+                    })
+                    .await?,
+                )
+            }
+            "file.copy" => {
+                let params: MoveParams = parse(params)?;
+                to_value(
+                    blocking(move |home| {
+                        files::copy(
+                            &files::resolve(&params.path, home)?,
+                            &files::resolve(&params.to, home)?,
+                        )
+                    })
+                    .await?,
+                )
+            }
+            "file.trash" => {
+                let params: PathParams = parse(params)?;
+                blocking(move |home| files::trash(&files::resolve(&params.path, home)?)).await?;
+                to_value(Empty {})
+            }
+            "file.restore" => {
+                let params: PathParams = parse(params)?;
+                to_value(
+                    blocking(move |home| files::restore(&files::resolve(&params.path, home)?))
+                        .await?,
                 )
             }
             "server.stop" => {
